@@ -12,7 +12,7 @@
 
 用法：
     python sync_data.py               按种子清单拉取并合并新交易日
-    python sync_data.py --workers 3   调整并发（默认 3）
+    python sync_data.py --workers 3   调整并发（默认 1）
     python sync_data.py --scan        枚举 BK0001..BK1800 发现新增板块（低频、慢）
 
 落盘 data/daily_flows.jsonl，一行一个交易日：
@@ -51,11 +51,16 @@ SCAN_CODE_MAX = 1800
 RETRIES = 2
 REQUEST_TIMEOUT = 6
 # 服务端按频率限流：超过阈值会临时拒绝连接。实测 1800 个请求并发 8 会触发，
-# 且封禁可持续十余小时。这里按每分钟 60 个的节奏走，宁可慢也不触发。
+# 且封禁可持续十余小时。这里每批 100 个、批间休眠 60 秒（约每分钟 100 个），宁可慢也不触发。
 BATCH_SIZE = 100
 BATCH_PAUSE = 60.0
-# 连续这么多个请求都失败，判定站点不可达，立即中止（被封时每个请求要重试 4 次，不等整批跑完）
+# 批内再切成小块提交：冷却必须发生在“没有在飞请求”的时刻，否则 sleep 期间工作线程
+# 照样把队列里的请求发出去，越限流越发请求。
+CHUNK_SIZE = 20
+# 连续这么多个请求都失败，判定碰上限流：先冷却重试，冷却后仍连续失败才判被封
 ABORT_AFTER = 3
+COOLDOWN_SECONDS = 90.0
+MAX_COOLDOWNS = 2
 
 
 def block_code(number: int) -> str:
@@ -192,60 +197,112 @@ def merge_history(days: dict[str, dict[str, list]], code: str, series: dict[str,
     return added
 
 
+def stale_first(codes: list[str], days: dict[str, dict[str, list]]) -> list[str]:
+    """最久没更新的板块排在前面。
+
+    中途被限流中止时，先补的应该是最缺数据的那批。否则每次都从清单开头重来，
+    尾部板块永远轮不到，日频库会越拖越碎。
+    """
+    last: dict[str, str] = {}
+    for date, rows in days.items():
+        for code in rows:
+            if date > last.get(code, ""):
+                last[code] = date
+    return sorted(codes, key=lambda code: (last.get(code, ""), code))
+
+
+def _run_codes(codes, workers, on_success, on_failure) -> None:
+    """提交一小块代码并等它们全部结束。冷却只能发生在块与块之间，所以不跨块持有 future。"""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(fetch_block_series, code): code for code in codes}
+        for future in concurrent.futures.as_completed(futures):
+            code = futures[future]
+            try:
+                name, series = future.result()
+            except Exception as exc:  # noqa: BLE001 - 单个板块失败不影响整体
+                on_failure(code, str(exc))
+            else:
+                on_success(code, name, series)
+
+
 def sync_codes(
     days: dict[str, dict[str, list]],
     codes: list[str],
     workers: int,
-) -> tuple[dict[str, str], list[str]]:
-    """分批并发拉取，返回 ({代码: 名称}, 失败列表)。批间休眠以避开服务端限流。"""
+) -> tuple[dict[str, str], list[str], bool]:
+    """分批拉取，返回 ({代码: 名称}, 失败列表, 是否中止)。
+
+    批间休眠 60 秒；批内每 CHUNK_SIZE 个评估一次连续失败，达到阈值就在块间真正停下来冷却，
+    冷却结束把这一块里失败的代码重跑一遍。
+    """
     found: dict[str, str] = {}
-    failures: list[str] = []
-    added = 0
-    done = 0
+    failures: dict[str, str] = {}
     total = len(codes)
     batches = [codes[i:i + BATCH_SIZE] for i in range(0, total, BATCH_SIZE)]
 
-    consecutive_failures = 0
+    state = {"consecutive": 0, "peak": 0, "added": 0, "attempted": set()}
+
+    def ok(code: str, name, series) -> None:
+        state["consecutive"] = 0
+        state["attempted"].add(code)
+        failures.pop(code, None)
+        if name:
+            found[code] = name
+            state["added"] += merge_history(days, code, series)
+
+    def bad(code: str, message: str) -> None:
+        state["consecutive"] += 1
+        state["peak"] = max(state["peak"], state["consecutive"])
+        state["attempted"].add(code)
+        failures[code] = message
+
+    cooldowns = 0
+    aborted_any = False
     for index, batch in enumerate(batches, start=1):
-        batch_failed = 0
         aborted = False
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(fetch_block_series, code): code for code in batch}
-            for future in concurrent.futures.as_completed(futures):
-                code = futures[future]
-                done += 1
-                try:
-                    name, series = future.result()
-                except Exception as exc:  # noqa: BLE001 - 单个板块失败不影响整体
-                    failures.append(f"{code}:{exc}")
-                    batch_failed += 1
-                    consecutive_failures += 1
-                    if consecutive_failures >= ABORT_AFTER:
-                        aborted = True
-                        break
-                else:
-                    consecutive_failures = 0
-                    if name:
-                        found[code] = name
-                        added += merge_history(days, code, series)
+        for start in range(0, len(batch), CHUNK_SIZE):
+            chunk = batch[start:start + CHUNK_SIZE]
+            state["peak"] = 0
+            _run_codes(chunk, workers, ok, bad)
+            if state["peak"] < ABORT_AFTER:
+                continue
+            if cooldowns < MAX_COOLDOWNS:
+                cooldowns += 1
+                print(
+                    f"[sync] 连续 {ABORT_AFTER} 个请求失败，降温停 {COOLDOWN_SECONDS:.0f} 秒再试"
+                    f"（第 {cooldowns}/{MAX_COOLDOWNS} 次）",
+                    flush=True,
+                )
+                time.sleep(COOLDOWN_SECONDS)
+                state["consecutive"] = 0
+                state["peak"] = 0
+                retry = [code for code in chunk if code in failures]
+                if retry:
+                    _run_codes(retry, workers, ok, bad)
+            else:
+                aborted = True
+                break
+        done = len(state["attempted"])
         if aborted:
+            aborted_any = True
             print(
-                f"[sync] 连续 {ABORT_AFTER} 个请求失败，判定目标站点不可达（限流或封禁），中止同步",
+                f"[sync] 冷却后仍连续 {ABORT_AFTER} 个请求失败，判定目标站点不可达（限流或封禁），中止同步",
                 flush=True,
             )
             break
         print(
             f"[sync] batch {index}/{len(batches)} done={done}/{total} "
-            f"blocks={len(found)} added_cells={added} failed={len(failures)}",
+            f"blocks={len(found)} added_cells={state['added']} failed={len(failures)}",
             flush=True,
         )
-        if batch_failed >= len(batch):
+        if batch and all(code in failures for code in batch):
+            aborted_any = True
             print("[sync] 本批全部失败，中止同步", flush=True)
             break
         if index < len(batches):
             time.sleep(BATCH_PAUSE)
 
-    return found, failures
+    return found, [f"{code}:{message}" for code, message in failures.items()], aborted_any
 
 
 def main(argv: list[str]) -> int:
@@ -268,10 +325,15 @@ def main(argv: list[str]) -> int:
         print(f"[sync] 按种子清单拉取 {len(codes)} 个行业板块")
 
     days = load_daily()
-    found, failures = sync_codes(days, codes, max(1, args.workers))
+    codes = stale_first(codes, days)
+    found, failures, aborted = sync_codes(days, codes, max(1, args.workers))
 
     if args.scan:
         seed_set = set(seed)
+        new_codes = sorted((c for c in found if c not in seed_set), key=lambda c: int(c[2:]))
+        if new_codes:
+            shown = "、".join(f"{c}({found[c]})" for c in new_codes[:20])
+            print(f"[sync] 扫到 {len(new_codes)} 个不在种子清单里的代码，人工确认后加入 blocks_seed.json：{shown}")
         merged = dict(blocks)
         merged.update(found)
         if seed_set:
@@ -288,6 +350,9 @@ def main(argv: list[str]) -> int:
     print(f"[sync] 完成 blocks={len(blocks)} dates={len(dates)} span={span} failed={len(failures)}")
     for item in failures[:8]:
         print(f"[sync] failed {item}")
+    if aborted:
+        print("[sync] 已中止，本次数据不完整（退出码 2），重跑会从断点往下补")
+        return 2
     if failures:
         print("[sync] 有失败项，重新运行本脚本会只补缺失的交易日")
     return 0

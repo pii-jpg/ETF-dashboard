@@ -8,7 +8,7 @@ import json
 import threading
 from pathlib import Path
 
-from build_flow_periods import fetch_sse_date
+from build_flow_periods import SZSE_HISTORY_START, fetch_sse_date
 
 
 ROOT = Path(__file__).resolve().parent
@@ -18,7 +18,7 @@ SSE_CACHE = DATA / "sse_share_history.json"
 SZ_CACHE = DATA / "szse_share_history.json"
 OUT = DATA / "etf_flow_history.json"
 WRITE_LOCK = threading.Lock()
-HISTORY_FLOOR = dt.date(2024, 1, 1)
+HISTORY_FLOOR = dt.date(2022, 1, 1)
 
 
 def read_json(path: Path, default):
@@ -40,7 +40,7 @@ def main() -> None:
         raise RuntimeError("请先运行 build_flow_periods.py")
     latest = dt.date.fromisoformat(flow["latest_date"])
     base_dates = [dt.date.fromisoformat(v["base_date"]) for v in flow.get("periods", {}).values() if v.get("base_date")]
-    # 历史时间线起点固定为 2024-01-01（自选区间可回溯到这里），不随周期增减而变化
+    # 历史时间线起点固定为 2022-01-01（自选区间可回溯到这里），不随周期增减而变化
     earliest = min(min(base_dates or [latest - dt.timedelta(days=370)]) - dt.timedelta(days=7), HISTORY_FLOOR - dt.timedelta(days=7))
 
     cache = read_json(SSE_CACHE, {"snapshots": {}})
@@ -82,7 +82,10 @@ def main() -> None:
         changes_by_date[current_date].extend([[code, shares - previous[code]] for code, shares in current.items() if code in previous and shares != previous[code]])
 
     sz = read_json(SZ_CACHE, {"snapshots": {}}).get("snapshots", {})
-    sz_dates = sorted(date for date, rows in sz.items() if rows and earliest.isoformat() <= date <= latest.isoformat())
+    # 深交所的前置基期比上交所早一天（2021-12-24），窗口按两者较早者取；
+    # 否则那份快照下载后无人消费，首个变化点的深交所增量会丢
+    sz_floor = min(earliest, SZSE_HISTORY_START)
+    sz_dates = sorted(date for date, rows in sz.items() if rows and sz_floor.isoformat() <= date <= latest.isoformat())
     for previous_date, current_date in zip(sz_dates, sz_dates[1:]):
         previous, current = sz[previous_date], sz[current_date]
         point = changes_by_date.setdefault(current_date, [])

@@ -13,10 +13,13 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+from build_all import clear_build_marker, now_iso, write_build_marker
 
 ROOT = Path(__file__).resolve().parent
 STEPS = [
@@ -49,6 +52,8 @@ def main() -> None:
     args = parser.parse_args()
 
     started = time.time()
+    write_build_marker("rebuild", now_iso())
+    atexit.register(clear_build_marker)
     for key, script, desc in STEPS:
         if args.only and args.only != key:
             continue

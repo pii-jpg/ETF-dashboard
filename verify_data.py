@@ -14,7 +14,7 @@ import json
 import random
 import re
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -54,12 +54,18 @@ def main() -> int:
     history = load("etf_flow_history.json")
     weights = load("index_weights.json")
 
+    # 起点只认 build_flow_history 的常量，不在验收侧再写一份日期
+    sys.path.insert(0, str(ROOT))
+    from build_flow_history import HISTORY_FLOOR
+    floor = HISTORY_FLOOR.isoformat()
+
     print("== 1. 交易所份额缓存 ==")
     sse_days_all = sorted(d for d, rows in sse.get("snapshots", {}).items() if rows)
     sz_days_all = sorted(d for d, rows in szse.get("snapshots", {}).items() if rows)
     both = set(sse_days_all) | set(sz_days_all)
     for name, snap, days in (("上交所", sse.get("snapshots", {}), sse_days_all), ("深交所", szse.get("snapshots", {}), sz_days_all)):
-        check(len(days) > 200, f"{name}快照天数", f"{len(days)} 天（{days[0]} → {days[-1]}）")
+        span = f"{days[0]} → {days[-1]}" if days else "无"
+        check(len(days) > 200, f"{name}快照天数", f"{len(days)} 天（{span}）")
         check(days == sorted(set(days)), f"{name}日期唯一且有序")
         empties = [d for d in days if not snap[d]]
         check(not empties, f"{name}无空快照", "" if not empties else f"空日期 {empties[:5]}")
@@ -69,15 +75,18 @@ def main() -> int:
             for day in trading_days(date.fromisoformat(prev) + timedelta(days=1), date.fromisoformat(cur) - timedelta(days=1)):
                 if day not in both:
                     gaps.append(day)
-        check(True, f"{name}区间内缺日", f"{len(gaps)} 天（均为休市日；本检查仅作提示）")
-        check(days[-1] == periods["latest_date"], f"{name}最新日期与快照一致", f"{days[-1]} / {periods['latest_date']}")
+        print(f"[提示] {name}区间内缺日 {len(gaps)} 天（均为休市日）")
+        check(days[-1] == periods["latest_date"] if days else False, f"{name}最新日期与快照一致",
+              f"{days[-1] if days else '无'} / {periods.get('latest_date')}")
+        check(bool(days) and days[0] <= floor, f"{name}缓存覆盖到起点",
+              f"首日 {days[0] if days else '无'} ≤ {floor}")
 
     print("\n== 2. 每日份额变化 ==")
     points = history.get("points", [])
     dates = [p["date"] for p in points]
     check(dates == sorted(set(dates)), "变化点日期唯一且有序", f"{len(dates)} 点")
-    check(history.get("earliest_date") == dates[0] and history.get("latest_date") == dates[-1],
-          "变化点首尾与 earliest/latest 一致", f"{dates[0]} → {dates[-1]}")
+    check(bool(dates) and history.get("earliest_date") == dates[0] and history.get("latest_date") == dates[-1],
+          "变化点首尾与 earliest/latest 一致", f"{dates[0]} → {dates[-1]}" if dates else "变化点为空")
     sse_days = sorted(d for d, rows in sse["snapshots"].items() if rows and history.get("earliest_date", "") <= d <= periods["latest_date"])
     check(history.get("coverage", {}).get("sse_dates") == len(sse_days), "变化点覆盖上交所快照",
           f"{history.get('coverage', {}).get('sse_dates')} / {len(sse_days)}")
@@ -116,9 +125,12 @@ def main() -> int:
                   f"{total:.2f}" + ("（仅前十大权重）" if idx.get("weight_partial") else ""))
 
     def board_share(code: str, pattern: str) -> float:
-        idx = weights["indexes"][code]
-        total = float(idx.get("weight_total") or sum(float(c["weight"]) for c in idx["constituents"]))
-        share = sum(float(c["weight"]) for c in idx["constituents"] if re.match(pattern, c["code"]))
+        idx = weights["indexes"].get(code) or {}
+        constituents = idx.get("constituents") or []
+        if not constituents:
+            return -1.0  # 缺该指数：让占比断言报 FAIL，而不是抛 KeyError
+        total = float(idx.get("weight_total") or sum(float(c["weight"]) for c in constituents))
+        share = sum(float(c["weight"]) for c in constituents if re.match(pattern, c["code"]))
         return share / total * 100
 
     for code, pattern, label in [
@@ -161,7 +173,7 @@ def main() -> int:
         sys.path.insert(0, str(ROOT))
         from build_flow_periods import fetch_sse_date
 
-        pool = [d for d in sse_days if d >= "2024-01-01"]
+        pool = [d for d in sse_days if d >= floor]
         for day in random.sample(pool, min(args.samples, len(pool))):
             rows = {r["code"]: r["shares"] for r in fetch_sse_date(date.fromisoformat(day))}
             cached = {code: int(v) for code, v in sse["snapshots"][day].items()}

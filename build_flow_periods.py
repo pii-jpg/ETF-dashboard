@@ -20,8 +20,9 @@ OUT = ROOT / "data" / "etf_flow_periods.json"
 URL = "https://query.sse.com.cn/commonQuery.do"
 SZSE_REPORT_URL = "https://www.szse.cn/api/report/ShowReport"
 SZSE_REPORT_REFERER = "https://www.szse.cn/market/fund/volume/etf/index.html"
-# 不得晚于最早周期的基准日（2024-01-01 → 2024-01-02），也不得晚于 SSE 缓存的起点（基准日 - 7 天 = 2023-12-25）
-SZSE_HISTORY_START = dt.date(2023, 12, 29)
+# 自选区间最早 2022-01-01；深交所起点取 2021-12-24，作为 2022-01-01 之前的前置快照，
+# 供首个变化点（2021-12-27）取基，与上交所缓存的前置基期对齐
+SZSE_HISTORY_START = dt.date(2021, 12, 24)
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132 Safari/537.36"
 
 PERIODS = [

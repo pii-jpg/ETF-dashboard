@@ -8,6 +8,7 @@ import json
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -49,22 +50,28 @@ INDEXES = {
 }
 
 
-def fetch(url: str, timeout: int = 30, retries: int = 2) -> bytes:
+def fetch(url: str, timeout: int = 30, retries: int = 2, not_found: type[Exception] | None = None) -> bytes:
     error = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA})
             with urllib.request.urlopen(req, timeout=timeout) as response:
                 return response.read()
+        except urllib.error.HTTPError as exc:
+            # 只有权重文件路径把 404 当作「没有这个文件」；行情等其他路径当普通错误重试
+            if exc.code == 404 and not_found is not None:
+                raise not_found(url) from exc
+            error = exc
+            time.sleep(0.8 * (attempt + 1))
         except Exception as exc:
             error = exc
             time.sleep(0.8 * (attempt + 1))
-    raise RuntimeError(url) from error
+    raise RuntimeError(f"{type(error).__name__}: {error}") from error
 
 
 def csindex_weight(code: str) -> list[dict]:
     url = f"https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/closeweight/{code}closeweight.xls"
-    df = pd.read_excel(io.BytesIO(fetch(url)))
+    df = pd.read_excel(io.BytesIO(fetch(url, timeout=40, retries=3, not_found=NoWeightFile)))
     df = df.iloc[:, :10]
     df.columns = ["date", "index_code", "index_name", "index_name_en", "stock_code", "stock_name", "stock_name_en", "exchange", "exchange_en", "weight"]
     df["stock_code"] = df["stock_code"].astype(str).str.extract(r"(\d+)", expand=False).str.zfill(6)
@@ -74,12 +81,20 @@ def csindex_weight(code: str) -> list[dict]:
 
 
 def cni_weight(code: str = "399006") -> list[dict]:
-    # 国证指数站点对高频下载限流，连续请求会返回“暂无数据”；这里加节流与重试
-    time.sleep(random.uniform(0.4, 0.9))
+    # 国证站点对高频下载限流，会用“暂无数据”（短载荷）回应；节流后多试几次再下结论。
+    # 只有服务端明确回“暂无数据”才算永久缺失（满 30 天仍会复查）；其余短载荷按临时失败算。
     url = "https://www.cnindex.com.cn/sample-detail/download?" + urllib.parse.urlencode({"indexcode": code})
-    raw = fetch(url, timeout=40, retries=3)
+    raw = b""
+    for _ in range(3):
+        time.sleep(random.uniform(0.4, 0.9))
+        raw = fetch(url, timeout=40, retries=3, not_found=NoWeightFile)
+        if len(raw) >= 100:
+            break
     if len(raw) < 100:
-        raise RuntimeError(raw.decode("utf-8", errors="ignore")[:20] or "empty payload")
+        text = raw.decode("utf-8", errors="ignore").strip()
+        # 国证对「不存在的指数」和「限流」都用短载荷回应，两者分不开：一律按临时失败，
+        # 宁可每次构建多试几次，也不把能取到的指数记成长期缺失。
+        raise RuntimeError(f"国证短载荷（{len(raw)} 字节）：{text[:20]}")
     df = pd.read_excel(io.BytesIO(raw))
     # 国证当前下载文件列：日期 / 样本代码 / 样本简称 / 所属行业 / 权重（%）
     if df.shape[1] >= 5:
@@ -131,6 +146,14 @@ def dynamic_index_candidates() -> tuple[list[str], dict[str, str], dict[str, flo
     return ordered[:MAX_DYNAMIC_INDEXES], names, scores
 
 
+class NoAShareBasket(RuntimeError):
+    """两个官方来源都返回了成分、但没有 A 股篮子（境外/债券/商品指数）：永久失败，不必每次重试。"""
+
+
+class NoWeightFile(RuntimeError):
+    """官方站点没有这个指数的权重文件（404 或“暂无数据”）：同样是永久失败。"""
+
+
 def fetch_index_weight(code: str) -> tuple[list[dict], str, bool]:
     """Try both official index-company download formats and keep A-share baskets.
 
@@ -138,9 +161,12 @@ def fetch_index_weight(code: str) -> tuple[list[dict], str, bool]:
     （如国证指数的 399001/399006），权重合计远小于 100，不能据此算占比。
     """
     errors = []
+    fetched = False
+    no_file_reasons: list[str] = []
     for source, getter in (("中证指数有限公司", csindex_weight), ("国证指数", cni_weight)):
         try:
             rows = getter(code)
+            fetched = True
             all_rows = [row for row in rows if row["code"].startswith(("0", "3", "4", "6", "8"))]
             weighted = [row for row in all_rows if row.get("weight", 0) > 0]
             total = sum(row["weight"] for row in weighted)
@@ -149,9 +175,47 @@ def fetch_index_weight(code: str) -> tuple[list[dict], str, bool]:
             if len(weighted) >= 5:
                 # 官方只公开部分权重（如国证指数仅前十大）：保留全量成分，未公开的权重为 0
                 return all_rows, source, True
+        except NoWeightFile as exc:
+            no_file_reasons.append(f"{source}: {exc}")
         except Exception as exc:
-            errors.append(f"{source}: {type(exc).__name__}")
-    raise RuntimeError("; ".join(errors) or "no A-share constituents")
+            # 只有这类（网络/解析）才值得下次重试；把底层原因一并带上，否则落盘只剩类型名
+            errors.append(f"{source}: {type(exc).__name__}: {str(exc)[:120]}")
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    if fetched:
+        # 至少一个来源给了成分，但凑不出 A 股篮子：再请求也不会变
+        raise NoAShareBasket("no A-share constituents")
+    raise NoWeightFile("；".join(no_file_reasons) or "官方无该指数权重文件")
+
+
+PERMANENT_RECHECK_DAYS = 30
+
+
+def permanent_expired(info: dict, now) -> bool:
+    """永久失败满 30 天复查一次：一次限流或临时故障也可能被误判成永久。"""
+    if not info.get("last_tried"):
+        return True
+    try:
+        tried = pd.Timestamp(info["last_tried"])
+    except Exception:
+        return True
+    if tried.tzinfo is None:
+        tried = tried.tz_localize("Asia/Shanghai")
+    return (now - tried) > pd.Timedelta(days=PERMANENT_RECHECK_DAYS)
+
+
+def apply_prices(indexes: dict, prices: dict) -> None:
+    """把最新价写回成分股：这一批没取到就保留上一次的价格，不用 null 覆盖。"""
+    for idx in indexes.values():
+        for x in idx["constituents"]:
+            q = prices.get(x["code"], {})
+            if q.get("price") is not None:
+                x["price"] = q["price"]
+            elif "price" not in x:
+                x["price"] = None
+            if q.get("name"):
+                x["name"] = q["name"]
+        idx["weight_total"] = sum(x["weight"] for x in idx["constituents"])
 
 
 def symbol(code: str) -> str:
@@ -180,7 +244,7 @@ def price_batch(codes: list[str]) -> dict[str, dict]:
 def main() -> None:
     import argparse
     parser = argparse.ArgumentParser(description="下载指数成分权重")
-    parser.add_argument("--retry-failed", action="store_true", help="重试上次失败的指数（默认跳过）")
+    parser.add_argument("--retry-failed", action="store_true", help="丢弃上次的永久失败分类，本次全部重试（默认：永久失败满 30 天才复查，临时失败每次重试）")
     args = parser.parse_args()
 
     candidates, official_names, scores = dynamic_index_candidates()
@@ -189,19 +253,37 @@ def main() -> None:
     if previous_payload.get("schema_version") != 2:
         previous_payload = {"indexes": {}, "coverage": {}}
     previous = previous_payload.get("indexes", {})
-    previous_failed = set(previous_payload.get("coverage", {}).get("failed_index_codes", []))
+    previous_coverage = previous_payload.get("coverage", {})
+    previous_failed = dict(previous_coverage.get("failed_details") or {})
+    if not previous_failed:
+        # 旧格式只存了代码清单、没有分类：一律当临时失败重试一次，让真正的永久失败被重新归类
+        previous_failed = {
+            code: {"kind": "transient", "reason": "legacy record"}
+            for code in previous_coverage.get("failed_index_codes", [])
+        }
     if args.retry_failed:
-        previous_failed = set()
+        previous_failed = {}
     indexes = {code: previous[code] for code in required if code in previous and previous[code].get("constituents")}
-    failed: dict[str, str] = {code: "previously confirmed non-A-share or unavailable" for code in required if code in previous_failed}
 
     def one(code: str):
         rows, source, partial = fetch_index_weight(code)
         return code, rows, source, partial
 
-    missing = [code for code in required if code not in indexes and code not in previous_failed]
+    # 永久失败保留下来不再占请求，但满 30 天复查一次（见 permanent_expired）；临时失败每次构建都重试
+    failed: dict[str, dict] = {}
+    retry_codes: list[str] = []
+    now = pd.Timestamp.now(tz="Asia/Shanghai")
+    for code in required:
+        if code in indexes:
+            continue
+        info = previous_failed.get(code)
+        if info and info.get("kind") == "permanent" and not permanent_expired(info, now):
+            failed[code] = info
+        else:
+            retry_codes.append(code)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-        future_map = {pool.submit(one, code): code for code in missing}
+        future_map = {pool.submit(one, code): code for code in retry_codes}
         for future in concurrent.futures.as_completed(future_map):
             code = future_map[future]
             try:
@@ -214,26 +296,34 @@ def main() -> None:
                     "weight_partial": partial,
                     "weight_coverage": round(sum(x["weight"] for x in rows), 2),
                 }
+                failed.pop(code, None)
                 tag = "（仅前十大权重）" if partial else ""
                 print(f"Loaded {code}: {len(rows)} constituents{tag}")
+            except (NoAShareBasket, NoWeightFile) as exc:
+                failed[code] = {"kind": "permanent", "reason": str(exc)[:400], "last_tried": pd.Timestamp.now(tz="Asia/Shanghai").isoformat(timespec="seconds")}
+                print(f"Skipped {code}: {exc}（长期缺失，满 30 天复查）")
             except Exception as exc:
-                failed[code] = str(exc)
-                print(f"Skipped {code}: {exc}")
+                failed[code] = {"kind": "transient", "reason": str(exc)[:400], "last_tried": pd.Timestamp.now(tz="Asia/Shanghai").isoformat(timespec="seconds")}
+                print(f"Skipped {code}: {exc}（临时失败，下次构建重试）")
 
     codes = sorted({x["code"] for idx in indexes.values() for x in idx["constituents"]})
     batches = [codes[i:i + 60] for i in range(0, len(codes), 60)]
     prices = {}
+    price_failures = {"batches": 0}
+
+    def price_batch_safe(batch: list[str]) -> dict[str, dict]:
+        """价格批次失败不该拖垮整次构建：吞下来只丢这批价格，权重与失败分类照常落盘。"""
+        try:
+            return price_batch(batch)
+        except Exception as exc:  # noqa: BLE001
+            price_failures["batches"] += 1
+            print(f"WARN 价格批次失败（{len(batch)} 只）：{exc}")
+            return {}
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        for part in pool.map(price_batch, batches):
+        for part in pool.map(price_batch_safe, batches):
             prices.update(part)
-    for idx in indexes.values():
-        total = sum(x["weight"] for x in idx["constituents"])
-        for x in idx["constituents"]:
-            q = prices.get(x["code"], {})
-            x["price"] = q.get("price")
-            if q.get("name"):
-                x["name"] = q["name"]
-        idx["weight_total"] = total
+    apply_prices(indexes, prices)
 
     payload = {
         "schema_version": 2,
@@ -243,6 +333,10 @@ def main() -> None:
             "requested_indexes": len(required),
             "loaded_indexes": len(indexes),
             "failed_indexes": len(failed),
+            "failed_permanent": sorted(code for code, info in failed.items() if info.get("kind") == "permanent"),
+            "failed_transient": sorted(code for code, info in failed.items() if info.get("kind") != "permanent"),
+            "failed_details": failed,
+            "prices_failed_batches": price_failures["batches"],
             "candidate_limit": MAX_DYNAMIC_INDEXES,
             "failed_index_codes": sorted(failed),
         },
@@ -255,7 +349,8 @@ def main() -> None:
     }
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    print(json.dumps({"indexes": len(indexes), "failed": len(failed), "stocks": len(codes), "prices": len(prices)}, ensure_ascii=False))
+    permanent = sum(1 for info in failed.values() if info.get("kind") == "permanent")
+    print(json.dumps({"indexes": len(indexes), "failed": len(failed), "failed_permanent_count": permanent, "failed_transient_count": len(failed) - permanent, "stocks": len(codes), "prices": len(prices)}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

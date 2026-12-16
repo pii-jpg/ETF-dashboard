@@ -41,6 +41,16 @@ function broadShareSeries(){
   const series=BROAD_INDEXES.map((item,i)=>({code:item.code,name:item.name,color:BROAD_COLORS[i],kind:'cumulative',values:[]}));
   // 每日增减与累计份额同源：同一次遍历既累加水位，也留下当日流量，两图互为差分
   const dailyShares=series.map(item=>({...item,kind:'dailyShares',values:[]}));
+  // 期初柱：区间基准日自己也画一根，柱值即基准日份额、当日增减记 null（当日无变动概念）
+  // 这样图上首末柱之差与右侧「主要宽基增加份额」（end_shares − base_shares）同基准，可直接对账
+  if(baseDate&&baseDate<=latest){
+    dates.push(baseDate);
+    for(let i=0;i<series.length;i+=1){
+      const code=series[i].code,known=cumulative.has(code);
+      series[i].values.push(known?cumulative.get(code):null);
+      dailyShares[i].values.push(null);
+    }
+  }
   for(const point of (state.history?.points||[]).filter(x=>x.date>baseDate&&x.date<=latest)){
     const added=new Map();
     for(const [etfCode,deltaShares] of point.changes||[]){
@@ -56,6 +66,18 @@ function broadShareSeries(){
     }
   }
   return {dates,series,dailyShares};
+}
+function weightCoverageText(){
+  const c=(state.weights&&state.weights.coverage)||{};
+  const perm=c.failed_permanent||[],trans=c.failed_transient||[];
+  const failedCount=(perm.length||trans.length)?perm.length+trans.length:(c.failed_indexes||(c.failed_index_codes||[]).length);
+  const head=`已载入 ${c.loaded_indexes||0} / ${c.requested_indexes||0} 个跟踪指数`;
+  if(!failedCount)return `${head}，没有取不到的指数`;
+  const parts=[];
+  if(perm.length)parts.push(`长期缺失 ${perm.length} 个（${perm.join('、')}；境外/债券/商品类无 A 股篮子或官方无权重文件，满 30 天复查一次）`);
+  if(trans.length)parts.push(`临时失败 ${trans.length} 个（${trans.join('、')}），下次构建重试`);
+  if(!perm.length&&!trans.length)parts.push(`有 ${failedCount} 个指数未取到（旧数据未分类，明细见 data/index_weights.json 的 coverage）`);
+  return `${head}；${parts.join('；')}`;
 }
 function broadIndexStats(){
   const groups=new Map(BROAD_INDEXES.map(item=>[item.code,{code:item.code,name:item.name,etfs:0,shares:0,delta:0}]));

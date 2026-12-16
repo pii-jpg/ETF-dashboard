@@ -17,7 +17,7 @@ function broadBarChart(labels,series,{unit='亿份',boxWidth=chartWidth,emptyTex
       let top,h;
       if(v>0){const yBase=y(upBase);upBase+=v;top=y(upBase);h=yBase-top}
       else{const yBase=y(downBase);downBase+=v;top=yBase;h=y(downBase)-yBase}
-      return `<rect x="${bx}" y="${top.toFixed(2)}" width="${barW.toFixed(2)}" height="${Math.max(.6,h).toFixed(2)}" fill="${v>=0?(s.positiveColor||s.color):(s.negativeColor||s.color)}"><title>${label} · ${s.name}：${signed(v,2,unit)}</title></rect>`;
+      return `<rect x="${bx}" y="${top.toFixed(2)}" width="${barW.toFixed(2)}" height="${Math.max(.6,h).toFixed(2)}" fill="${v>=0?(s.positiveColor||s.color):(s.negativeColor||s.color)}"><title>${label} · ${s.name}：${s.kind==='cumulative'?num(v,2)+unit:signed(v,2,unit)}</title></rect>`;
     }).join('');
   }).join('');
   const targets=labels.map((_,i)=>`<rect class="trend-hover-target" data-star-point="${i}" data-star-x="${(pad.l+i*groupW+groupW/2).toFixed(2)}" x="${(pad.l+i*groupW).toFixed(2)}" y="${pad.t}" width="${Math.max(1,groupW).toFixed(2)}" height="${height-pad.t-pad.b}"/>`).join('');
@@ -33,7 +33,7 @@ function broadChangePanel(){
   return `<section class="panel broad-change-panel">
     <div class="panel-title"><h2>主要宽基增加份额</h2><span>${periodLabel}${rows.length<all.length?` · 已选 ${rows.length}/${all.length}`:''}</span></div>
     <div class="broad-change-list" style="justify-content:${rows.length>=4?'space-between':'flex-start'}">${body}</div>
-    <div class="chart-data-note">区间内各指数全部跟踪ETF的份额变动合计（亿份）；无期初基期的ETF不计入；仅统计上方勾选的宽基。</div>
+    <div class="chart-data-note">区间内各指数全部跟踪ETF的份额变动合计（亿份）；无期初基期的ETF不计入；仅统计上方勾选的宽基。与左侧累计份额同基准：各ETF都有基准日披露时，左侧首末两柱之差即本行数值（首柱为区间基准日，见左图说明）。</div>
   </section>`;
 }
 function broadSharePanel(){
@@ -63,11 +63,11 @@ function broadSharePanel(){
     <div class="panel-title flow-history-head"><div class="flow-history-title"><h2>重点宽基累计份额</h2><small>${allSeries.length?`已选 ${picked.length}/${allSeries.length} 个宽基`:'暂无宽基'}</small></div><div class="chart-tools"><div class="chips chart-pan" aria-label="重点宽基份额柱状图左右移动"><button data-broad-pan="left" data-step="${panStep}" data-max="${visible.maxPan}" ${!visible.canLeft?'disabled':''}>← 左移</button><button data-broad-pan="right" data-step="${panStep}" data-max="${visible.maxPan}" ${!visible.canRight?'disabled':''}>右移 →</button></div><div class="chips chart-zoom" aria-label="重点宽基份额柱状图缩放"><button data-broad-zoom="out" ${state.broadZoom<=1?'disabled':''}>− 缩小</button><button data-broad-zoom="reset">${zoomLabel(state.broadZoom)}</button><button data-broad-zoom="in" ${visible.visible<=12?'disabled':''}>＋ 放大</button></div></div></div>
     ${picker}
     <div data-broad-chart="cumulative">${chart}</div>
-    <div class="chart-data-note">累计份额 = 该指数全部跟踪ETF（含指数增强、指增产品）的交易所披露份额合计，每个交易日一个数值（自周期起点逐日累加披露变动）；同一交易日一根柱，自上而下按 ${pickedNames||'所选宽基'} 堆叠（图例同序），柱高为当日有披露的所选指数合计；取消勾选后其余宽基重新堆叠且不再计入柱高；归类以披露的跟踪指数代码为准，无代码时按名称匹配并排除境外、双创、国证等其他指数名；无起点披露的ETF不计入；不随上方筛选变化。</div>
+    <div class="chart-data-note">累计份额 = 该指数全部跟踪ETF（含指数增强、指增产品）的交易所披露份额合计，每个交易日一个数值（自周期起点逐日累加披露变动），首柱即区间基准日（期初）本身的份额，与右侧「主要宽基增加份额」同基准——各 ETF 都有基准日披露时，首末两柱之差就是右侧该行的区间增加份额；同一交易日一根柱，自上而下按 ${pickedNames||'所选宽基'} 堆叠（图例同序），柱高为当日有披露的所选指数合计；取消勾选后其余宽基重新堆叠且不再计入柱高；归类以披露的跟踪指数代码为准，无代码时按名称匹配并排除境外、双创、国证等其他指数名；无起点披露的ETF不计入；不随上方筛选变化。</div>
     <div class="broad-daily-block" data-broad-chart="daily">
       <div class="broad-chart-sub"><span>重点宽基每日增减</span><div class="trend-legend" style="margin:0"><span><i style="background:#f05f66"></i>净申购</span><span><i style="background:#33c58e"></i>净赎回</span></div></div>
       ${dailyChart}
-      <div class="chart-data-note">每日增减 = 该指数全部跟踪ETF当日披露的份额变动合计（亿份），红柱为净申购、绿柱为净赎回；与上方累计份额同源（逐日差分），某ETF当日无披露时其变动不计入当日、跨日差分归入再次披露当日。</div>
+      <div class="chart-data-note">每日增减 = 该指数全部跟踪ETF当日披露的份额变动合计（亿份），红柱为净申购、绿柱为净赎回；与上方累计份额同源（逐日差分），某ETF当日无披露时其变动不计入当日、跨日差分归入再次披露当日；区间基准日那根是累计图的起点，当日增减记「—」、不计入本期。</div>
     </div>
   </section>`};
 }
@@ -232,10 +232,11 @@ function bindStarTrendTooltip(labels,series,{scope='#star-view',digits=4,unit='%
   const show=(target,event)=>{
     const index=Number(target.dataset.starPoint);
     const sum=total?series.reduce((acc,item)=>{const v=item.values[index];return acc+(Number.isFinite(v)?v:0)},0):0;
+    const hasValue=series.some(item=>Number.isFinite(item.values[index]));
     tooltip.innerHTML=`<b>${labels[index]}</b>${series.map(item=>{
       const value=item.values[index];
       return `<span><i style="background:${item.color}"></i>${item.name}<strong>${Number.isFinite(value)?num(value,digits)+unit:'—'}</strong></span>`;
-    }).join('')}${total?`<span class="tooltip-total"><i></i>合计<strong>${num(sum,digits)+unit}</strong></span>`:''}`;
+    }).join('')}${total?`<span class="tooltip-total"><i></i>合计<strong>${hasValue?num(sum,digits)+unit:'—'}</strong></span>`:''}`;
     tooltip.hidden=false;
     if(guide){guide.setAttribute('x1',target.dataset.starX);guide.setAttribute('x2',target.dataset.starX);guide.setAttribute('visibility','visible')}
     position(event.clientX,event.clientY);
@@ -433,10 +434,10 @@ function renderChiNext(){renderBoard(BOARD_VIEWS.chinext)}
 function renderMethod(){
   const p=state.flows;
   $('#method-view').innerHTML=`<div class="method-grid">
-    <article class="panel"><h2>数据更新</h2><dl><dt>盘中行情</dt><dd>交易时段实时刷新，当前快照 ${quoteTime(state.quoteSummary.as_of)}</dd><dt>ETF基金份额</dt><dd>日频，最新完整日期 ${p.latest_date}</dd><dt>历史周期</dt><dd>${PERIODS.map(k=>`${p.periods[k].label}：${p.periods[k].base_date?p.periods[k].base_date+(p.periods[k].end_date?' → '+p.periods[k].end_date:''):'未选择'}`).join('；')}</dd></dl></article>
-    <article class="panel"><h2>计算口径</h2><dl><dt>份额变化</dt><dd>预置周期：最新披露基金份额 − 周期起点最近可用交易日基金份额；自选区间：止日（或之前最近披露日）份额 − 起日（或之前最近披露日）份额，所选日期无披露时自动回退；起日早于本地历史起点或止日晚于最新数据时，按可用范围自动收敛（起日早于深交所缓存的极少数情况会退回最早可用快照，否则深市 ETF 会整组缺失）</dd><dt>估算金额</dt><dd>份额变化 × 当前盘中价格</dd><dt>重点宽基累计份额</dt><dd>六个重点宽基按交易所披露的跟踪指数代码归类，仅在没有披露代码时按名称模式匹配并排除境外、双创、国证等其他指数名；累计份额为该指数全部跟踪 ETF（含指数增强、指增产品）的交易所披露份额合计（自周期起点逐日累加披露变动）；图中同一交易日一根柱，自上而下按 沪深300、科创50、创业板指、上证50、中证500、中证1000 堆叠，柱高为当日有披露的各指数合计；无起点披露的 ETF 不计入</dd><dt>重点宽基每日增减</dt><dd>每日增减为该指数全部跟踪 ETF 当日披露的份额变动合计，红柱为净申购、绿柱为净赎回，与累计份额同源（逐日差分）；某 ETF 当日无披露时其变动不计入当日，跨日差分归入再次披露当日</dd><dt>科创板 / 创业板权重占比</dt><dd>权重占比 = 该板块成分股（科创板：证券代码 688/689 开头；创业板：300/301/302 开头）权重之和 ÷ 全部成分股权重之和；科创板跟踪沪深300、上证50、中证500、中证1000，创业板跟踪沪深300、深证成指、中证500、中证1000；最新交易日为指数公司披露的实际权重值，历史每日以该权重为锚、按成分股与指数未复权收盘价相对锚定日的变动回溯估算，未还原历史调仓与历史自由流通股本变化</dd><dt>方向</dt><dd>正数为净申购，负数为净赎回</dd><dt>资金轮动</dt><dd>按ETF名称及跟踪指数名称，将估算金额归入宽基、科技、医药、消费、金融地产、周期资源、新能源制造、红利价值、债券、商品、货币、港股海外等互斥方向；无法明确识别的归入“其他”。</dd><dt>重点宽基</dt><dd>沪深300、上证50、中证500、中证1000、创业板和科创50相关ETF。按ETF名称或预设标签筛选，仅用于聚合展示，不代表国家队持仓认定。</dd></dl></article>
+    <article class="panel"><h2>数据更新</h2><dl><dt>盘中行情</dt><dd>交易时段实时刷新，当前快照 ${quoteTime(state.quoteSummary.as_of)}</dd><dt>ETF基金份额</dt><dd>日频，最新完整日期 ${p.latest_date}</dd><dt>历史周期</dt><dd>${PERIODS.map(k=>{const pp=p.periods[k]||{};if(!pp.base_date)return `${pp.label||k}：未选择`;const end=pp.end_date||p.latest_date;return end&&end!==pp.base_date?`${pp.label}：${pp.base_date} → ${end}`:`${pp.label}：${pp.base_date}`}).join('；')}</dd><dt>上次数据构建</dt><dd>${buildStatusText()}</dd><dt>指数权重覆盖</dt><dd>${weightCoverageText()}</dd></dl></article>
+    <article class="panel"><h2>计算口径</h2><dl><dt>份额变化</dt><dd>预置周期：最新披露基金份额 − 周期起点最近可用交易日基金份额；自选区间：止日（或之前最近披露日）份额 − 起日（或之前最近披露日）份额，所选日期无披露时自动回退；起日早于本地历史起点或止日晚于最新数据时，按可用范围自动收敛（起日早于深交所缓存的极少数情况会退回最早可用快照，否则深市 ETF 会整组缺失）</dd><dt>估算金额</dt><dd>份额变化 × 当前盘中价格</dd><dt>重点宽基累计份额</dt><dd>六个重点宽基按交易所披露的跟踪指数代码归类，仅在没有披露代码时按名称模式匹配并排除境外、双创、国证等其他指数名；累计份额为该指数全部跟踪 ETF（含指数增强、指增产品）的交易所披露份额合计（自周期起点逐日累加披露变动）；图中同一交易日一根柱，自上而下按 沪深300、科创50、创业板指、上证50、中证500、中证1000 堆叠，柱高为当日有披露的各指数合计；图中第一根柱为区间基准日（期初）份额，各 ETF 都有基准日披露时首末两柱之差即「主要宽基增加份额」的区间值；无起点披露的 ETF 不计入</dd><dt>重点宽基每日增减</dt><dd>每日增减为该指数全部跟踪 ETF 当日披露的份额变动合计，红柱为净申购、绿柱为净赎回，与累计份额同源（逐日差分）；某 ETF 当日无披露时其变动不计入当日，跨日差分归入再次披露当日；区间基准日那根为累计图起点，当日增减记「—」、不计入本期</dd><dt>科创板 / 创业板权重占比</dt><dd>权重占比 = 该板块成分股（科创板：证券代码 688/689 开头；创业板：300/301/302 开头）权重之和 ÷ 全部成分股权重之和；科创板跟踪沪深300、上证50、中证500、中证1000，创业板跟踪沪深300、深证成指、中证500、中证1000；最新交易日为指数公司披露的实际权重值，历史每日以该权重为锚、按成分股与指数未复权收盘价相对锚定日的变动回溯估算，未还原历史调仓与历史自由流通股本变化</dd><dt>方向</dt><dd>正数为净申购，负数为净赎回</dd><dt>资金轮动</dt><dd>按ETF名称及跟踪指数名称，将估算金额归入宽基、科技、医药、消费、金融地产、周期资源、新能源制造、红利价值、债券、商品、货币、港股海外等互斥方向；无法明确识别的归入“其他”。</dd><dt>重点宽基</dt><dd>沪深300、上证50、中证500、中证1000、创业板和科创50相关ETF。按ETF名称或预设标签筛选，仅用于聚合展示，不代表国家队持仓认定。</dd></dl></article>
     <article class="panel warning"><h2>重要限制</h2><p>ETF资金流不能识别具体申购账户，因此不能直接确认是否来自中央汇金、证金或其他国家队机构。沪深两市均采用交易所官方日频份额；累计份额只统计能确认跟踪上述六个宽基指数的ETF，债券、商品和境外指数不计入。</p></article>
-    <article class="panel"><h2>数据源</h2><p><a href="${p.sources.sse}" target="_blank" rel="noreferrer">上交所ETF基金份额</a></p><p><a href="${p.sources.szse}" target="_blank" rel="noreferrer">深交所ETF基金规模</a></p><p>指数权重：中证指数、国证指数；盘中价格、成交及成分股未复权日线收盘价：腾讯证券行情接口</p><p class="muted">网页显示的是公开数据代理指标，不构成投资建议。</p></article>
+    <article class="panel"><h2>数据源</h2><p><a href="${p.sources.sse}" target="_blank" rel="noreferrer">上交所ETF基金份额</a></p><p><a href="${p.sources.szse}" target="_blank" rel="noreferrer">深交所ETF基金规模</a></p><p>指数权重：中证指数、国证指数；取不到的指数分永久缺失（无 A 股篮子或官方无权重文件）与临时失败（下次构建重试），明细见上方「指数权重覆盖」</p><p>盘中价格、成交及成分股未复权日线收盘价：腾讯证券行情接口</p><p class="muted">网页显示的是公开数据代理指标，不构成投资建议。</p></article>
   </div>`;
 }
 
@@ -455,11 +456,13 @@ $$('[data-view]').forEach(b=>b.onclick=()=>switchView(b.dataset.view));
 $('#refresh').onclick=()=>load(true);
 let searchTimer=0;
 $('#search').oninput=e=>{state.search=e.target.value.trim().toLowerCase();clearTimeout(searchTimer);searchTimer=setTimeout(render,200)};
-load();setInterval(()=>load(false),30000);
+load();setInterval(()=>{if(document.hidden)return;load(false)},30000);setInterval(watchDataVersion,2500);
 
 /* ======================= 板块资金流视图 ======================= */
 const SECTOR_URL='data/weekly.json';
 let secCache=null,secWeek=-1,secPick='',secKey='net',secDir=-1;
+// weekly.json 重建后由数据版本探针调它清缓存，否则已打开的页面永远重读旧 panels
+function invalidateSectorCache(){if(secCache){secCache=null;secWeek=-1}}
 
 function secYi(v){return (v>=0?'+':'')+(v/1e8).toFixed(2);}
 
@@ -567,6 +570,10 @@ function renderSector(){
   secLoad(function(){
     const d=secCache,wi=secWeek,week=d.weeks[wi];
     const rows=secRows();
+    const totalL2=d.blocks.filter(b=>b.l===2).length;
+    // 参照取份额最新交易日，不取盘中时间戳：盘中板块日频数据本来就该落后一天
+    const latestDay=(state.flows&&state.flows.latest_date)||'';
+    const behind=Boolean(latestDay&&d.span&&d.span.end&&d.span.end<latestDay);
     const inflow=rows.filter(r=>r.net>0).sort((a,b)=>b.net-a.net).slice(0,10);
     const outflow=rows.filter(r=>r.net<0).sort((a,b)=>a.net-b.net).slice(0,10);
     const ranked=rows.slice().sort((a,b)=>b.net-a.net);
@@ -594,7 +601,7 @@ function renderSector(){
     host.innerHTML=
       '<div class="sec-section-title">板块资金流 · 按申万行业</div>'+
       '<div class="sec-cards">'+
-        '<div class="sec-card"><span class="sec-card-k">统计周</span><span class="sec-card-v">'+week.k+'</span><span class="sec-hint">'+week.s+' ~ '+week.e+' · '+week.n+' 个交易日</span></div>'+
+        '<div class="sec-card"><span class="sec-card-k">统计周</span><span class="sec-card-v">'+week.k+'</span><span class="sec-hint">'+week.s+' ~ '+week.e+' · '+week.n+' 个交易日 · 数据截止 '+((d.span&&d.span.end)||week.e)+(behind?'（落后于最新交易日 '+latestDay+'）':'')+'</span></div>'+
         '<div class="sec-card"><span class="sec-card-k">净流入</span><span class="sec-card-v up">'+rows.filter(r=>r.net>0).length+'</span><span class="sec-hint">个二级行业</span></div>'+
         '<div class="sec-card"><span class="sec-card-k">净流出</span><span class="sec-card-v down">'+rows.filter(r=>r.net<0).length+'</span><span class="sec-hint">个二级行业</span></div>'+
         '<div class="sec-card"><span class="sec-card-k">净流入居首</span><span class="sec-card-v">'+(ranked[0]?ranked[0].l2:'—')+'</span><span class="sec-hint">'+(ranked[0]?secYi(ranked[0].net)+' 亿元':'')+'</span></div>'+
@@ -607,7 +614,7 @@ function renderSector(){
         '<div class="sec-card"><div class="sec-card-head"><strong>本周净流入 Top 10</strong><span class="sec-hint">主力净额，单位亿元</span></div>'+secBar(inflow,'up')+'</div>'+
         '<div class="sec-card"><div class="sec-card-head"><strong>本周净流出 Top 10</strong><span class="sec-hint">主力净额，单位亿元</span></div>'+secBar(outflow,'down')+'</div>'+
       '</div>'+
-      '<div class="sec-card"><div class="sec-card-head"><strong>全部二级行业</strong><span class="sec-hint">'+rows.length+' 个</span></div>'+
+      '<div class="sec-card"><div class="sec-card-head"><strong>全部二级行业</strong><span class="sec-hint">'+rows.length+' / '+totalL2+' 个（本周有披露 / 白名单）</span></div>'+
       '<div class="sec-tablewrap"><table class="sec-table"><thead><tr><th class="sec-th">#</th>'+th+'</tr></thead><tbody>'+tb+'</tbody></table></div></div>';
 
     if(picked)secDrawTrend(picked);

@@ -5,6 +5,7 @@ import datetime as dt
 import html
 import json
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -12,8 +13,8 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from socketserver import TCPServer
 from pathlib import Path
+from socketserver import TCPServer
 
 import static_files
 
@@ -39,10 +40,48 @@ INDEX_SYMBOLS = {
 }
 
 _lock = threading.Lock()
+_fetch_lock = threading.Lock()  # 上游取数串行化：同一时刻只跑一趟
+_refresh_lock = threading.Lock()
+_refresh_state: dict = {"running": False, "error": ""}
 _stock_price_lock = threading.Lock()
 _quote_cache: dict = {"at": 0.0, "payload": None}
 _share_history_cache: dict = {}
 _share_history_lock = threading.Lock()
+
+# 页面据这几个文件的 mtime/size 判断数据是否换了一套。
+VERSION_FILES = {
+    "flows": DATA_DIR / "etf_flow_periods.json",
+    "history": DATA_DIR / "etf_flow_history.json",
+    "weights": DATA_DIR / "index_weights.json",
+    "weekly": DATA_DIR / "weekly.json",
+    "build_status": DATA_DIR / "build_status.json",
+}
+BUILD_MARKER_FILE = DATA_DIR / "build_in_progress.json"
+BUILD_MARKER_STALE_SECONDS = 3600  # 构建每跑一步会刷一次标记 mtime（心跳），所以这里的余量只需大于单步最长超时（1800s）
+
+
+def build_in_progress() -> bool:
+    try:
+        stamp = BUILD_MARKER_FILE.stat().st_mtime
+    except OSError:
+        return False
+    return time.time() - stamp < BUILD_MARKER_STALE_SECONDS
+
+
+def data_version_payload() -> dict:
+    """数据版本：文件身份变了才让页面重载，构建中则让页面先等。"""
+    parts = []
+    for name, path in VERSION_FILES.items():
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        parts.append(f"{name}:{stat.st_mtime_ns}:{stat.st_size}")
+    return {
+        "version": "|".join(parts),
+        "building": build_in_progress(),
+        "checked_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
 
 
 def fetch(url: str, referer: str = "", timeout: int = 25, retries: int = 4) -> bytes:
@@ -330,8 +369,15 @@ def quote_batch(items: list[dict]) -> list[dict]:
 def build_live_payload(force: bool = False) -> dict:
     now = time.time()
     with _lock:
-        if not force and _quote_cache["payload"] and now - _quote_cache["at"] < QUOTE_TTL:
-            return _quote_cache["payload"]
+        cached = _quote_cache["payload"]
+        if not force and cached is not None and now - _quote_cache["at"] < QUOTE_TTL:
+            return cached
+    # 上游取数放在 _lock 之外：请求线程读快照时不再被 2–4 秒的网络等待堵住
+    with _fetch_lock:
+        with _lock:  # 等锁期间可能已有别的线程刷新完成
+            cached = _quote_cache["payload"]
+            if not force and cached is not None and time.time() - _quote_cache["at"] < QUOTE_TTL:
+                return cached
         universe = load_universe()
         items = universe["items"]
         batches = [items[i:i + 60] for i in range(0, len(items), 60)]
@@ -383,7 +429,8 @@ def build_live_payload(force: bool = False) -> dict:
         cache_tmp = LIVE_CACHE_FILE.with_suffix(".tmp")
         cache_tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         cache_tmp.replace(LIVE_CACHE_FILE)
-        _quote_cache.update(at=now, payload=payload)
+        with _lock:
+            _quote_cache.update(at=time.time(), payload=payload)
         return payload
 
 
@@ -398,6 +445,72 @@ def load_last_live_payload(error: Exception) -> dict | None:
         return payload
     except Exception:
         return None
+
+
+def _kick_refresh() -> None:
+    """快照过期就在后台线程刷新一趟，函数立即返回，不让请求线程等网络。"""
+    with _refresh_lock:
+        if _refresh_state["running"]:
+            return
+        _refresh_state["running"] = True
+    threading.Thread(target=_refresh_worker, daemon=True, name="quote-refresh").start()
+
+
+def _refresh_worker() -> None:
+    try:
+        build_live_payload(force=True)
+        _refresh_state["error"] = ""
+    except Exception as exc:  # 后台失败不炸线程，下一次轮询仍拿到手上这份快照
+        _refresh_state["error"] = str(exc)
+    finally:
+        with _refresh_lock:
+            _refresh_state["running"] = False
+
+
+def live_payload_for_request(force: bool) -> tuple[dict, bool]:
+    """返回 (payload, 是否为过期快照)。
+
+    force：用户点了刷新，同步取最新。其余情况先把手上的快照交出去，后台再刷一趟，
+    单次轮询从等 2–4 秒变成 20 毫秒；代价是这一帧可能比上一轮旧一个轮询周期。
+    """
+    if force:
+        return build_live_payload(True), False
+    with _lock:
+        cached, cached_at = _quote_cache["payload"], _quote_cache["at"]
+    if cached is not None:
+        stale = time.time() - cached_at >= QUOTE_TTL
+        if stale:
+            _kick_refresh()
+        return cached, stale
+    snapshot = load_last_live_payload(RuntimeError("实时行情首次加载中"))
+    _kick_refresh()
+    if snapshot is not None:
+        return snapshot, True
+    return build_live_payload(True), False
+
+
+def run_builders() -> None:
+    """启动后在后台跑数据构建。
+
+    实际逻辑在 build_all.py：它落日志、写状态文件、给出退出码，定时任务也跑它，
+    两边共用一份实现，免得“浏览器启动时做了什么”和“定时任务做了什么”逐渐分叉。
+    """
+    runner = ROOT / "build_all.py"
+    if not runner.exists():
+        print("[数据构建] 跳过：build_all.py 不存在")
+        return
+    try:
+        # 不捕获输出，子进程直接写控制台，构建进度照旧逐行可见
+        proc = subprocess.run(
+            [sys.executable, str(runner), "--trigger", "startup"],
+            cwd=str(ROOT),
+            check=False,
+        )
+    except OSError as exc:
+        print(f"[数据构建] 启动失败：{exc}")
+        return
+    if proc.returncode != 0:
+        print(f"[数据构建] 有脚本失败（退出码 {proc.returncode}），详见 data/build.log")
 
 
 def stock_symbol(code: str, is_index: bool = False) -> str:
@@ -616,7 +729,7 @@ class Handler(SimpleHTTPRequestHandler):
             status, stale = 200, False
             try:
                 force = urllib.parse.parse_qs(parsed.query).get("force", ["0"])[0] == "1"
-                payload = build_live_payload(force)
+                payload, stale = live_payload_for_request(force)
             except Exception as exc:
                 payload = load_last_live_payload(exc)
                 if payload is None:
@@ -634,6 +747,16 @@ class Handler(SimpleHTTPRequestHandler):
             if encoding:
                 self.send_header("Content-Encoding", encoding)
                 self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if parsed.path == "/api/data-version":
+            # 轻量探针：页面每 2.5 秒问一次，构建收尾即可重载，不必等 30 秒轮询
+            body = json.dumps(data_version_payload(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -723,6 +846,8 @@ def main() -> None:
     print("关闭此窗口即可停止服务。")
     if "--open" in sys.argv:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    if "--build" in sys.argv:
+        threading.Thread(target=run_builders, daemon=True, name="data-builders").start()
     server.serve_forever()
 
 
